@@ -46,7 +46,11 @@ struct i2c_mik32_data {
 	struct i2c_msg *current;
 	uint8_t errs;
 	bool is_restart;
+#ifdef CONFIG_I2C_TARGET
 	bool master_active;
+	bool slave_attached;
+	struct i2c_target_config *slave_cfg;
+#endif
 };
 
 static inline uint32_t i2c_map_dt_bitrate(uint32_t bitrate)
@@ -84,6 +88,27 @@ static inline void i2c_mik32_disable_interrupts(const struct i2c_mik32_config  *
 	cfg->regs->CR1 &= ~I2C_INTMASK;
 }
 
+#define i2c_mik32_disable(cfg) {cfg->regs->CR1 &= ~I2C_CR1_PE_M;}
+
+#define i2c_mik32_enable(cfg) {cfg->regs->CR1 |= I2C_CR1_PE_M;}
+#define i2c_mik32_restart(cfg) {i2c_mik32_disable(cfg); i2c_mik32_enable(cfg);}
+
+static void i2c_mik32_enable_interrupts(const struct i2c_mik32_config  *cfg) {
+	cfg->regs->CR1 |= I2C_CR1_RXIE_M | I2C_CR1_TXIE_M | I2C_CR1_ADDRIE_M | I2C_CR1_NACKIE_M | I2C_CR1_STOPIE_M | I2C_CR1_TCIE_M | I2C_CR1_ERRIE_M;
+}
+
+#if defined(CONFIG_I2C_TARGET)
+static void i2c_mik32_target_start(const struct i2c_mik32_config  *cfg) {
+	cfg->regs->CR2 &= ~I2C_CR2_RELOAD_M;
+
+	i2c_mik32_enable_interrupts(cfg);
+}
+
+#define i2c_mik32_slave_ack(cfg) {cfg->regs->CR2 &= ~I2C_CR2_NACK_M;}
+
+#define i2c_mik32_slave_nack(cfg) {cfg->regs->CR2 |= I2C_CR2_NACK_M;}
+#endif
+
 static void i2c_mik32_isr(const void *param)
 {
   const struct device *dev = (const struct device *)param;
@@ -116,8 +141,7 @@ static void i2c_mik32_isr(const void *param)
 		if (status & I2C_ISR_OVR_M) {
 			data->errs |= I2C_ERROR_OVR;			
 		}
-		cfg->regs->CR1 &= ~I2C_CR1_PE_M;
-		cfg->regs->CR1 |= I2C_CR1_PE_M;
+		i2c_mik32_restart(cfg);
 	}
 
 	if ((status & I2C_ISR_NACKF_M) && (int_mask & I2C_CR1_NACKIE_M)) {
@@ -125,8 +149,7 @@ static void i2c_mik32_isr(const void *param)
 		i2c_mik32_disable_interrupts(cfg);
 		/* Сброс I2C */
 		data->errs = I2C_ERROR_NACK;
-		cfg->regs->CR1 &= ~I2C_CR1_PE_M;
-		cfg->regs->CR1 |= I2C_CR1_PE_M;
+		i2c_mik32_restart(cfg);
 	}
 
 	if ((status & I2C_ISR_STOPF_M) && (int_mask & I2C_CR1_STOPIE_M)) {
@@ -143,8 +166,7 @@ static void i2c_mik32_isr(const void *param)
 		data->xfered_len++;
 		if ((data->xfered_len > data->xfer_len) && (data->master_active == false))
 		{
-			cfg->regs->CR1 &= ~I2C_CR1_PE_M;
-			cfg->regs->CR1 |= I2C_CR1_PE_M;
+			i2c_mik32_restart(cfg);
 
 			cfg->regs->CR2 |= I2C_CR2_STOP_M;
 			k_sem_give(&data->sync_sem);
@@ -189,8 +211,7 @@ static void i2c_mik32_isr(const void *param)
 			/* Выключить все прерывания I2C */
 			i2c_mik32_disable_interrupts(cfg);
 			/* Сброс I2C */
-			cfg->regs->CR1 &= ~I2C_CR1_PE_M;
-			cfg->regs->CR1 |= I2C_CR1_PE_M;
+			i2c_mik32_restart(cfg);
 
 			if (data->xfered_len < data->xfer_len)
 			{
@@ -308,7 +329,7 @@ static int i2c_mik32_xfer_end(const struct device *dev)
 
 	i2c_mik32_disable_interrupts(cfg);
 
-	/* Wait for stop condition is done. */
+	/* Wait for stop condition */
 	while (cfg->regs->ISR & I2C_ISR_BUSY_M) {
 		/* NOP */
 	}
@@ -386,7 +407,7 @@ static int i2c_mik32_transfer(const struct device *dev,
 	k_sem_take(&data->bus_mutex, K_FOREVER);
 
 	/* Enable i2c device */
-	cfg->regs->CR1 |= I2C_CR1_PE_M;
+	i2c_mik32_enable(cfg);
 
 	if (data->dev_config & I2C_ADDR_10_BITS) {
 		cfg->regs->CR2 |= I2C_CR2_ADD10_M;
@@ -421,8 +442,17 @@ static int i2c_mik32_transfer(const struct device *dev,
 		}
 	}
 
+#if defined(CONFIG_I2C_TARGET)
+	data->master_active = false;
+	if (!data->slave_attached) {
+		i2c_mik32_disable(cfg);
+	} else {
+		i2c_slave_start(cfg);
+	}
+#else
 	/* Disable I2C device */
-	cfg->regs->CR1 &= ~I2C_CR1_PE_M;
+	i2c_mik32_disable(cfg);	
+#endif
 
 	k_sem_give(&data->bus_mutex);
 
@@ -490,6 +520,10 @@ static DEVICE_API(i2c, i2c_mik32_driver_api) = {
 	.transfer = i2c_mik32_transfer,
 #ifdef CONFIG_I2C_RTIO
 	.iodev_submit = i2c_iodev_submit_fallback,
+#endif
+#if defined(CONFIG_I2C_TARGET)
+	.target_register = i2c_mik32_target_register,
+	.target_unregister = i2c_mik32_target_unregister,
 #endif
 };
 
